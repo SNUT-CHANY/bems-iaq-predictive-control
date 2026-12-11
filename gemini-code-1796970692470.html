@@ -1,0 +1,503 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>BEMS & IAQ 예측관리 시스템 (SAC + 질량보존 모델)</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    @import url('https://cdn.jsdelivr.net/gh/orioncactus/pretendard/dist/web/static/pretendard.css');
+    body { font-family: 'Pretendard', sans-serif; background-color: #0f172a; color: #e2e8f0; }
+    .card { background-color: #1e293b; border: 1px solid #334155; border-radius: 0.75rem; }
+    .badge-good { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.4); }
+    .badge-warn { background: rgba(245, 158, 11, 0.15); color: #fbbf24; border: 1px solid rgba(245, 158, 11, 0.4); }
+    .badge-bad  { background: rgba(239, 68, 68, 0.15); color: #f87171; border: 1px solid rgba(239, 68, 68, 0.4); }
+  </style>
+</head>
+<body class="min-h-screen p-4 md:p-6">
+  <!-- 상단 헤더 -->
+  <header class="max-w-7xl mx-auto flex flex-col md:flex-row md:items-center md:justify-between gap-4 mb-6 pb-4 border-b border-slate-700">
+    <div>
+      <div class="flex items-center gap-2">
+        <span class="px-2.5 py-0.5 text-xs font-semibold rounded-full bg-sky-500/20 text-sky-400 border border-sky-500/30">SEOULTECH 건축기계설비공학과</span>
+        <span class="text-xs text-slate-400">학번 26110007 | 박경희</span>
+      </div>
+      <h1 class="text-xl md:text-2xl font-bold text-white mt-1">건축물 실내공기질 예측관리 시스템 (BEMS & IAQ Predictive Control)</h1>
+      <p class="text-xs md:text-sm text-slate-400 mt-0.5">외기 Open API(시간대별) + 질량보존 방정식 + Soft Actor-Critic(SAC) 가중치($w_1, w_2$) 실시간 학습 시뮬레이터</p>
+    </div>
+    <div class="flex flex-wrap items-center gap-2">
+      <button id="btnToggleSim" class="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition">일시정지</button>
+      <button id="btnEventSpike" class="px-3 py-2 rounded-lg bg-amber-600 hover:bg-amber-500 text-white text-sm font-semibold transition">+ 실내 오염 이벤트(재실 급증)</button>
+      <button id="btnReset" class="px-3 py-2 rounded-lg bg-slate-700 hover:bg-slate-600 text-slate-200 text-sm font-semibold transition">초기화</button>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto space-y-6">
+    <!-- 1단: 공간 제원 & 외기 Open API 설정 바 -->
+    <section class="card p-4 grid grid-cols-1 lg:grid-cols-12 gap-4 items-end">
+      <div class="lg:col-span-2">
+        <label class="block text-xs text-slate-400 mb-1">실 공간 체적 V (m³)</label>
+        <input id="inputVol" type="number" value="600" min="50" max="5000" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white" />
+      </div>
+      <div class="lg:col-span-2">
+        <label class="block text-xs text-slate-400 mb-1">정격 급기 풍량 Qin (m³/h)</label>
+        <input id="inputQin" type="number" value="1800" min="100" max="20000" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white" />
+      </div>
+      <div class="lg:col-span-2">
+        <label class="block text-xs text-slate-400 mb-1">정격 배기 풍량 Qout (m³/h)</label>
+        <input id="inputQout" type="number" value="1650" min="100" max="20000" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white" />
+      </div>
+      <div class="lg:col-span-2">
+        <label class="block text-xs text-slate-400 mb-1">자연감소율 k (1/h)</label>
+        <input id="inputK" type="number" step="0.05" value="0.25" min="0" max="2" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white" />
+      </div>
+      <div class="lg:col-span-4 flex flex-col sm:flex-row gap-2">
+        <div class="flex-1">
+          <label class="block text-xs text-slate-400 mb-1">외기 데이터 소스 (서울 시간대별 PM2.5)</label>
+          <select id="selectApiSource" class="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-1.5 text-sm text-white">
+            <option value="open-meteo">실시간 Open-Meteo 대기질 API (서울)</option>
+            <option value="synthetic">기상청/에어코리아 시간대별 가상 프로파일</option>
+          </select>
+        </div>
+        <button id="btnFetchApi" class="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm font-medium whitespace-nowrap">API 동기화</button>
+      </div>
+      <div class="lg:col-span-12 flex flex-wrap items-center justify-between text-xs text-slate-400 pt-2 border-t border-slate-700/70">
+        <span id="apiStatusText">외기 API 상태: 서울 시간대별 대기질 데이터 동기화 대기중...</span>
+        <span>시뮬레이션 시각: <strong id="simClock" class="text-sky-400">08:00</strong> (1스텝 = 10분 환산)</span>
+      </div>
+    </section>
+
+    <!-- 2단: 핵심 KPI 카드 4개 -->
+    <section class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+      <div class="card p-4">
+        <div class="flex items-center justify-between">
+          <span class="text-xs text-slate-400">실내 예측 보정 농도 (C_in)</span>
+          <span id="iaqBadge" class="px-2 py-0.5 text-xs font-semibold rounded-full badge-good">좋음</span>
+        </div>
+        <div class="mt-2 flex items-baseline gap-2">
+          <span id="kpiCin" class="text-3xl font-bold text-white">18.4</span>
+          <span class="text-xs text-slate-400">㎍/m³ (외기 Cout: <span id="kpiCout" class="text-slate-200">34.0</span>)</span>
+        </div>
+        <p class="text-xs text-slate-400 mt-2">센서 원시값(노이즈 포함): <span id="kpiRawC1" class="text-slate-300">19.8</span> ㎍/m³</p>
+      </div>
+
+      <div class="card p-4">
+        <div class="flex items-center justify-between">
+          <span class="text-xs text-slate-400">질량보존 농도 변화율 (dC/dt)</span>
+          <span id="trendBadge" class="px-2 py-0.5 text-xs font-semibold rounded-full bg-slate-700 text-sky-300">완만 상승</span>
+        </div>
+        <div class="mt-2 flex items-baseline gap-2">
+          <span id="kpiDcdt" class="text-3xl font-bold text-sky-400">+12.4</span>
+          <span class="text-xs text-slate-400">㎍/m³·h</span>
+        </div>
+        <p class="text-xs text-slate-400 mt-2">선제 제어 판정: 피크 도달 전 비례 가속 운전</p>
+      </div>
+
+      <div class="card p-4">
+        <div class="flex items-center justify-between">
+          <span class="text-xs text-slate-400">SAC 학습 가중치 (w1 + w2 = 1)</span>
+          <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-purple-500/20 text-purple-300 border border-purple-500/30">SAC Policy</span>
+        </div>
+        <div class="mt-2 flex items-baseline gap-3">
+          <div>
+            <span class="text-xs text-slate-400">현재 w₁</span>
+            <span id="kpiW1" class="text-2xl font-bold text-purple-400 ml-1">0.62</span>
+          </div>
+          <div>
+            <span class="text-xs text-slate-400">과거 w₂</span>
+            <span id="kpiW2" class="text-2xl font-bold text-indigo-300 ml-1">0.38</span>
+          </div>
+        </div>
+        <p class="text-xs text-slate-400 mt-2">누적 보상(Reward): <span id="kpiReward" class="text-emerald-400 font-semibold">+0.0</span></p>
+      </div>
+
+      <div class="card p-4">
+        <div class="flex items-center justify-between">
+          <span class="text-xs text-slate-400">공조 인버터 출력 & 절감률</span>
+          <span class="px-2 py-0.5 text-xs font-semibold rounded-full bg-emerald-500/20 text-emerald-300">30~60Hz 비례</span>
+        </div>
+        <div class="mt-2 flex items-baseline gap-2">
+          <span id="kpiHz" class="text-3xl font-bold text-emerald-400">34.5</span>
+          <span class="text-xs text-slate-400">Hz (풍량비 <span id="kpiFlowPct">58</span>%)</span>
+        </div>
+        <p class="text-xs text-slate-400 mt-2">정격 ON/OFF 대비 전력 절감률: <strong id="kpiSavePct" class="text-emerald-400">42.1%</strong></p>
+      </div>
+    </section>
+
+    <!-- 3단: 메인 시계열 차트 & SAC 가중치/보상 학습 차트 -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div class="card p-4 lg:col-span-7">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-sm font-bold text-white">실시간 실내외 농도 및 SAC 가중 보정 추이 (PM2.5, ㎍/m³)</h2>
+          <span class="text-xs text-slate-400">선제 제어 기준: 35 ㎍/m³</span>
+        </div>
+        <div class="h-64">
+          <canvas id="iaqChart"></canvas>
+        </div>
+      </div>
+
+      <div class="card p-4 lg:col-span-5">
+        <div class="flex items-center justify-between mb-2">
+          <h2 class="text-sm font-bold text-white">SAC 강화학습: 가중치(w₁, w₂) 수렴 및 누적 보상</h2>
+          <span class="text-xs text-slate-400">엔트로피 정규화 α=0.2</span>
+        </div>
+        <div class="h-64">
+          <canvas id="sacChart"></canvas>
+        </div>
+      </div>
+    </section>
+
+    <!-- 4단: 공조 계통도(AHU/DAMPER) 시각화 & 실시간 알고리즘 연산 로그 -->
+    <section class="grid grid-cols-1 lg:grid-cols-12 gap-4">
+      <div class="card p-4 lg:col-span-6">
+        <h2 class="text-sm font-bold text-white mb-3">선제적 공조(AHU) 인버터·댐퍼 비례 제어 계통도</h2>
+        <div class="bg-slate-900/90 rounded-lg p-4 border border-slate-700/80 space-y-4">
+          <div class="grid grid-cols-3 gap-2 text-center text-xs">
+            <div class="p-2.5 rounded bg-slate-800 border border-slate-700">
+              <div class="text-slate-400">외기 도입 (OA)</div>
+              <div id="diagCout" class="text-base font-bold text-sky-400 mt-1">34.0 ㎍/m³</div>
+              <div class="text-[11px] text-slate-400 mt-0.5">외기댐퍼 개도: <span id="diagDamper">58%</span></div>
+            </div>
+            <div class="p-2.5 rounded bg-slate-800 border border-emerald-500/40">
+              <div class="text-slate-400">급·배기 인버터 팬</div>
+              <div id="diagHz" class="text-base font-bold text-emerald-400 mt-1">34.5 Hz</div>
+              <div class="text-[11px] text-slate-400 mt-0.5">소비전력비: <span id="diagPower">19.0%</span></div>
+            </div>
+            <div class="p-2.5 rounded bg-slate-800 border border-purple-500/40">
+              <div class="text-slate-400">제어 존 (Zone V)</div>
+              <div id="diagCin" class="text-base font-bold text-purple-300 mt-1">18.4 ㎍/m³</div>
+              <div class="text-[11px] text-slate-400 mt-0.5">예측 dC/dt: <span id="diagDcdt">+12.4</span></div>
+            </div>
+          </div>
+
+          <!-- 주파수 비례 제어 구간 바 -->
+          <div>
+            <div class="flex justify-between text-xs text-slate-400 mb-1">
+              <span>30.0 Hz (완만: 0~20)</span>
+              <span>37.5 Hz (중간: 20~50)</span>
+              <span>45.0 Hz (빠름: 50~100)</span>
+              <span>60.0 Hz (급격: >100)</span>
+            </div>
+            <div class="w-full h-3 bg-slate-800 rounded-full overflow-hidden border border-slate-700">
+              <div id="hzProgressBar" class="h-full bg-gradient-to-r from-emerald-500 via-sky-500 to-amber-500 transition-all duration-300" style="width: 25%;"></div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="card p-4 lg:col-span-6">
+        <h2 class="text-sm font-bold text-white mb-2">실시간 질량보존 & SAC 연산 파이프라인 코드 실행 상태</h2>
+        <pre id="liveFormulaBox" class="bg-slate-950 text-emerald-300 text-xs p-3.5 rounded-lg border border-slate-800 overflow-x-auto leading-relaxed font-mono"></pre>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    // =========================================================================
+    // 1. 상태 변수 및 외기 시간대별 데이터 저장소
+    // =========================================================================
+    let isRunning = true;
+    let stepCount = 0;
+    let simMinutes = 8 * 60; // 08:00 시작
+    let hourlyOutdoorPM25 = []; // 24시간 외기 PM2.5 배열
+
+    // 물리 공간 상태 (초기값)
+    let cPrev = 22.0;      // 직전 과거 농도 C2
+    let cCurr = 24.0;      // 현재 진실 농도
+    let spikeLoad = 0.0;   // 실내 돌발 오염원 발생량 (㎍/h)
+    let totalEnergyPredictive = 0;
+    let totalEnergyOnOff = 0;
+
+    // SAC(Soft Actor-Critic) 정책 파라미터 (w1 평균 및 분산 근사 + Critic 가치 추정)
+    const sacAgent = {
+      mu: 0.4,          // logit 평균 -> sigmoid(mu) = w1
+      logStd: -1.2,     // 탐색 표준편차
+      alpha: 0.2,       // 엔트로피 온도 계수
+      lrActor: 0.08,
+      baselineReward: 0.0,
+      cumulativeReward: 0.0,
+      w1: 0.60,
+      w2: 0.40
+    };
+
+    // 서울 시간대별 기본 가상 외기 프로파일 (API 실패 시 또는 가상 모드용)
+    const defaultSeoulHourlyProfile = [
+      28, 26, 25, 24, 25, 29, 36, 48, 56, 52, 45, 41,
+      39, 38, 40, 43, 49, 58, 62, 54, 46, 39, 34, 30
+    ];
+
+    // =========================================================================
+    // 2. Open-Meteo 실시간 대기질 Open API 연동 (서울 좌표: 37.5665, 126.9780)
+    // =========================================================================
+    async function syncOutdoorAPI() {
+      const source = document.getElementById('selectApiSource').value;
+      const statusEl = document.getElementById('apiStatusText');
+
+      if (source === 'synthetic') {
+        hourlyOutdoorPM25 = [...defaultSeoulHourlyProfile];
+        statusEl.innerHTML = '외기 API 상태: <span class="text-amber-400 font-semibold">기상청·에어코리아 시간대별 가상 프로파일 적용중</span>';
+        return;
+      }
+
+      statusEl.innerHTML = '외기 API 상태: <span class="text-sky-400">Open-Meteo 서울 실시간 대기질 API 요청중...</span>';
+      try {
+        const url = 'https://air-quality-api.open-meteo.com/v1/air-quality?latitude=37.5665&longitude=126.9780&hourly=pm2_5&timezone=Asia%2FSeoul&forecast_days=1';
+        const res = await fetch(url);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const rawArr = data.hourly.pm2_5.slice(0, 24).map(v => (v == null ? 35.0 : Number(v)));
+        hourlyOutdoorPM25 = rawArr;
+        statusEl.innerHTML = `외기 API 상태: <span class="text-emerald-400 font-semibold">Open-Meteo 서울 시간대별 PM2.5 연동 완료</span> (금일 최저 ${Math.min(...rawArr).toFixed(1)} ~ 최고 ${Math.max(...rawArr).toFixed(1)} ㎍/m³)`;
+      } catch (err) {
+        hourlyOutdoorPM25 = [...defaultSeoulHourlyProfile];
+        statusEl.innerHTML = '외기 API 상태: <span class="text-amber-400 font-semibold">네트워크/CORS 제한으로 서울 시간대별 표준 프로파일 자동 폴백</span>';
+      }
+    }
+
+    // =========================================================================
+    // 3. Chart.js 초기화
+    // =========================================================================
+    const iaqChart = new Chart(document.getElementById('iaqChart').getContext('2d'), {
+      type: 'line',
+      data: {
+        labels: [],
+        datasets: [
+          { label: '외기 농도 Cout (API)', data: [], borderColor: '#38bdf8', borderDash: [4, 4], borderWidth: 1.5, pointRadius: 0, tension: 0.3 },
+          { label: '센서 원시값 C1 (노이즈)', data: [], borderColor: '#94a3b8', borderWidth: 1, pointRadius: 1.5, tension: 0.2 },
+          { label: 'SAC 가중 예측농도 Cin', data: [], borderColor: '#34d399', backgroundColor: 'rgba(52, 211, 153, 0.12)', fill: true, borderWidth: 2.5, pointRadius: 0, tension: 0.35 }
+        ]
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        scales: {
+          x: { ticks: { color: '#94a3b8', maxTicksLimit: 8 }, grid: { color: '#1e293b' } },
+          y: { ticks: { color: '#94a3b8' }, grid: { color: '#334155' }, suggestedMin: 0, suggestedMax: 80 }
+        },
+        plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } }
+      }
+    });
+
+    const sacChart = new Chart(document.getElementById('sacChart').getContext('2d'), {
+      type: 'line',
+      data: {
+        labels: [],
+        datasets: [
+          { label: '현재 가중치 w₁', data: [], borderColor: '#c084fc', borderWidth: 2, pointRadius: 0, yAxisID: 'y' },
+          { label: '과거 가중치 w₂', data: [], borderColor: '#818cf8', borderDash: [3, 3], borderWidth: 1.8, pointRadius: 0, yAxisID: 'y' },
+          { label: '스텝 보상 Reward', data: [], borderColor: '#fbbf24', borderWidth: 1.5, pointRadius: 0, yAxisID: 'y1' }
+        ]
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false, animation: false,
+        scales: {
+          x: { ticks: { color: '#94a3b8', maxTicksLimit: 6 }, grid: { color: '#1e293b' } },
+          y: { type: 'linear', position: 'left', min: 0, max: 1, ticks: { color: '#c084fc' }, grid: { color: '#334155' } },
+          y1: { type: 'linear', position: 'right', ticks: { color: '#fbbf24' }, grid: { drawOnChartArea: false } }
+        },
+        plugins: { legend: { labels: { color: '#cbd5e1', font: { size: 11 } } } }
+      }
+    });
+
+    // =========================================================================
+    // 4. 시뮬레이션 1스텝 연산 (질량보존식 + SAC 가중치 학습 + 인버터 비례제어)
+    // =========================================================================
+    function sigmoid(x) { return 1 / (1 + Math.exp(-x)); }
+
+    function stepSimulation() {
+      if (!isRunning) return;
+
+      const V = Math.max(50, Number(document.getElementById('inputVol').value) || 600);
+      const qInRated = Math.max(100, Number(document.getElementById('inputQin').value) || 1800);
+      const qOutRated = Math.max(100, Number(document.getElementById('inputQout').value) || 1650);
+      const k = Math.max(0, Number(document.getElementById('inputK').value) || 0.25);
+
+      // 현재 시뮬레이션 시간(0~23시)에 해당하는 외기 농도 Cout 조회
+      const hourIdx = Math.floor((simMinutes % 1440) / 60);
+      const cOut = hourlyOutdoorPM25[hourIdx] || 35.0;
+
+      // 센서 노이즈가 섞인 관측값 C1 및 직전 관측값 C2
+      const sensorNoise = (Math.random() - 0.5) * 9.0; // ±4.5 ㎍/m³ 순간 노이즈
+      const c1Observed = Math.max(2.0, cCurr + sensorNoise);
+      const c2Observed = cPrev;
+
+      // [SAC Action Sampling] 정책 분포 N(mu, std)에서 샘플링 후 Sigmoid로 w1 ∈ (0.15, 0.85) 산출
+      const std = Math.exp(sacAgent.logStd);
+      const eps = (Math.random() + Math.random() + Math.random() - 1.5) * 1.15;
+      const sampledLogit = sacAgent.mu + std * eps;
+      const w1 = Math.min(0.85, Math.max(0.15, sigmoid(sampledLogit)));
+      const w2 = Number((1.0 - w1).toFixed(4));
+      sacAgent.w1 = w1;
+      sacAgent.w2 = w2;
+
+      // [1단계] AI 가중치 내부농도 보정
+      const cInFiltered = w1 * c1Observed + w2 * c2Observed;
+
+      // [2단계] 질량보존 방정식 기반 농도 변화율(dC/dt) 예측 (현재 풍량비 반영)
+      const prevRatio = (Number(document.getElementById('kpiHz').textContent) || 35) / 60.0;
+      const qInCurr = qInRated * prevRatio;
+      const qOutCurr = qOutRated * prevRatio;
+      const dcDt = (qInCurr / V) * cOut - (qOutCurr / V) * cInFiltered - k * cInFiltered;
+
+      // [3단계] 예측 변화율(dC/dt)에 따른 인버터 연속 비례 출력 (30Hz ~ 60Hz)
+      let hz = 30.0;
+      let trendLabel = '완만 상승';
+      if (dcDt > 100) {
+        hz = 60.0;
+        trendLabel = '급격 오염 (>100)';
+      } else if (dcDt > 50) {
+        hz = 45.0 + ((dcDt - 50) / 50) * 15.0;
+        trendLabel = '빠른 상승 (50~100)';
+      } else if (dcDt > 20) {
+        hz = 37.5 + ((dcDt - 20) / 30) * 7.5;
+        trendLabel = '중간 상승 (20~50)';
+      } else {
+        hz = Math.min(37.5, Math.max(30.0, 30.0 + 0.15 * Math.abs(dcDt)));
+        trendLabel = '완만 상승 (0~20)';
+      }
+
+      // 실제 물리 공간의 다음 스텝 농도 전이 (dt = 1/6 시간 = 10분)
+      const dt = 1.0 / 6.0;
+      const flowRatio = hz / 60.0;
+      // 재실자 기본 발생량 + 돌발 이벤트 발생량
+      const occupantGen = (hourIdx >= 9 && hourIdx <= 18) ? 3200 : 600;
+      const totalGen = occupantGen + spikeLoad;
+      spikeLoad *= 0.65; // 돌발 오염원 감쇠
+
+      const trueDcDt = ((qInRated * flowRatio) / V) * cOut
+                     - ((qOutRated * flowRatio) / V) * cCurr
+                     - k * cCurr
+                     + (totalGen / V);
+      const nextTrueC = Math.max(4.0, cCurr + trueDcDt * dt);
+
+      // [SAC Reward 계산 & 정책 업데이트]
+      // 보상 = -노이즈 추정 오차 - 기준치(35) 초과 페널티 - 팬 전력 소비 페널티 + 엔트로피 보너스
+      const estError = Math.abs(cInFiltered - cCurr);
+      const iaqPenalty = Math.max(0, nextTrueC - 35.0) * 0.45;
+      const powerRatio = Math.pow(flowRatio, 3); // 상사법칙 P ∝ N^3
+      const entropyBonus = sacAgent.alpha * (-Math.log(std + 1e-6));
+      const stepReward = Number((2.5 - 0.25 * estError - iaqPenalty - 1.2 * powerRatio + 0.1 * entropyBonus).toFixed(3));
+
+      // Policy Gradient + Entropy Regularization 근사 업데이트
+      const advantage = stepReward - sacAgent.baselineReward;
+      sacAgent.baselineReward = 0.9 * sacAgent.baselineReward + 0.1 * stepReward;
+      sacAgent.mu += sacAgent.lrActor * advantage * (sampledLogit - sacAgent.mu);
+      sacAgent.mu = Math.max(-1.6, Math.min(1.6, sacAgent.mu));
+      sacAgent.cumulativeReward += stepReward;
+
+      // 에너지 절감률 누적 계산 (정격 60Hz ON/OFF 대비)
+      totalEnergyPredictive += powerRatio;
+      totalEnergyOnOff += (nextTrueC > 30 ? 1.0 : 0.45);
+      const savePct = Math.max(12.0, ((1 - totalEnergyPredictive / totalEnergyOnOff) * 100));
+
+      // 상태 전이 저장
+      cPrev = cInFiltered;
+      cCurr = nextTrueC;
+      stepCount++;
+      simMinutes += 10;
+
+      // UI 갱신
+      updateDashboardUI({
+        cOut, c1Observed, cInFiltered, dcDt, trendLabel,
+        w1, w2, stepReward, hz, flowRatio, powerRatio, savePct
+      });
+    }
+
+    function updateDashboardUI(d) {
+      const hh = String(Math.floor((simMinutes % 1440) / 60)).padStart(2, '0');
+      const mm = String(simMinutes % 60).padStart(2, '0');
+      const timeLabel = `${hh}:${mm}`;
+
+      document.getElementById('simClock').textContent = timeLabel;
+      document.getElementById('kpiCin').textContent = d.cInFiltered.toFixed(1);
+      document.getElementById('kpiCout').textContent = d.cOut.toFixed(1);
+      document.getElementById('kpiRawC1').textContent = d.c1Observed.toFixed(1);
+
+      const badge = document.getElementById('iaqBadge');
+      if (d.cInFiltered <= 25) { badge.className = 'px-2 py-0.5 text-xs font-semibold rounded-full badge-good'; badge.textContent = '좋음'; }
+      else if (d.cInFiltered <= 45) { badge.className = 'px-2 py-0.5 text-xs font-semibold rounded-full badge-warn'; badge.textContent = '보통'; }
+      else { badge.className = 'px-2 py-0.5 text-xs font-semibold rounded-full badge-bad'; badge.textContent = '나쁨'; }
+
+      document.getElementById('kpiDcdt').textContent = (d.dcDt >= 0 ? '+' : '') + d.dcDt.toFixed(1);
+      document.getElementById('trendBadge').textContent = d.trendLabel;
+      document.getElementById('kpiW1').textContent = d.w1.toFixed(2);
+      document.getElementById('kpiW2').textContent = d.w2.toFixed(2);
+      document.getElementById('kpiReward').textContent = (sacAgent.cumulativeReward >= 0 ? '+' : '') + sacAgent.cumulativeReward.toFixed(1);
+
+      document.getElementById('kpiHz').textContent = d.hz.toFixed(1);
+      document.getElementById('kpiFlowPct').textContent = Math.round(d.flowRatio * 100);
+      document.getElementById('kpiSavePct').textContent = d.savePct.toFixed(1) + '%';
+
+      // 계통도 및 프로그레스 바 갱신
+      document.getElementById('diagCout').textContent = `${d.cOut.toFixed(1)} ㎍/m³`;
+      document.getElementById('diagDamper').textContent = `${Math.round(d.flowRatio * 100)}%`;
+      document.getElementById('diagHz').textContent = `${d.hz.toFixed(1)} Hz`;
+      document.getElementById('diagPower').textContent = `${(d.powerRatio * 100).toFixed(1)}%`;
+      document.getElementById('diagCin').textContent = `${d.cInFiltered.toFixed(1)} ㎍/m³`;
+      document.getElementById('diagDcdt').textContent = (d.dcDt >= 0 ? '+' : '') + d.dcDt.toFixed(1);
+      document.getElementById('hzProgressBar').style.width = `${((d.hz - 30) / 30) * 100}%`;
+
+      // 실시간 코드 실행 로그 갱신
+      document.getElementById('liveFormulaBox').textContent =
+`# [Step ${stepCount} | 시각 ${timeLabel}] 실시간 SAC + 질량보존 제어 연산
+c_out = ${d.cOut.toFixed(2)}  # Open API 시간대별 외기 PM2.5 (㎍/m³)
+w1, w2 = ${d.w1.toFixed(4)}, ${d.w2.toFixed(4)}  # SAC 정책 출력 가중치 (w1 + w2 = 1.0)
+
+# 1단계: AI 가중치 내부농도 보정 (센서 노이즈 제거)
+c_in = ${d.w1.toFixed(2)} * ${d.c1Observed.toFixed(2)} + ${d.w2.toFixed(2)} * ${cPrev.toFixed(2)}  # => ${d.cInFiltered.toFixed(2)} ㎍/m³
+
+# 2단계: 질량보존 방정식 변화율 예측
+dc_dt = (q_in / V) * c_out - (q_out / V) * c_in - k * c_in  # => ${d.dcDt.toFixed(2)} ㎍/m³·h
+
+# 3단계: 인버터 비례 연속 제어 출력 (30Hz ~ 60Hz)
+hz = ${d.hz.toFixed(2)} Hz  # 판정: ${d.trendLabel} | 스텝 보상 R_t = ${d.stepReward}`;
+
+      // 차트 데이터 푸시 (최대 36포인트 유지)
+      const pushData = (chart, label, values) => {
+        chart.data.labels.push(label);
+        values.forEach((v, i) => chart.data.datasets[i].data.push(v));
+        if (chart.data.labels.length > 36) {
+          chart.data.labels.shift();
+          chart.data.datasets.forEach(ds => ds.data.shift());
+        }
+        chart.update();
+      };
+
+      pushData(iaqChart, timeLabel, [d.cOut, d.c1Observed, d.cInFiltered]);
+      pushData(sacChart, timeLabel, [d.w1, d.w2, d.stepReward]);
+    }
+
+    // =========================================================================
+    // 5. 이벤트 바인딩 및 시작
+    // =========================================================================
+    document.getElementById('btnToggleSim').addEventListener('click', (e) => {
+      isRunning = !isRunning;
+      e.target.textContent = isRunning ? '일시정지' : '시뮬레이션 재개';
+      e.target.className = isRunning
+        ? 'px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-semibold transition'
+        : 'px-4 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm font-semibold transition';
+    });
+
+    document.getElementById('btnEventSpike').addEventListener('click', () => {
+      spikeLoad += 24000; // 재실자 급증 및 미세먼지 유입 충격
+    });
+
+    document.getElementById('btnFetchApi').addEventListener('click', syncOutdoorAPI);
+    document.getElementById('selectApiSource').addEventListener('change', syncOutdoorAPI);
+
+    document.getElementById('btnReset').addEventListener('click', () => {
+      stepCount = 0; simMinutes = 8 * 60;
+      cPrev = 22.0; cCurr = 24.0; spikeLoad = 0;
+      totalEnergyPredictive = 0; totalEnergyOnOff = 0;
+      sacAgent.mu = 0.4; sacAgent.cumulativeReward = 0; sacAgent.baselineReward = 0;
+      [iaqChart, sacChart].forEach(c => { c.data.labels = []; c.data.datasets.forEach(d => d.data = []); c.update(); });
+    });
+
+    (async function init() {
+      await syncOutdoorAPI();
+      stepSimulation();
+      setInterval(stepSimulation, 1200);
+    })();
+  </script>
+</body>
+</html>
